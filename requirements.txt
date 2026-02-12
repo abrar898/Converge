@@ -1,0 +1,7 @@
+django>=5.0
+channels>=4.0
+daphne>=4.0
+djangorestframework>=3.14
+channels-redis>=4.0
+y-py>=0.6
+django-cors-headers>=4.3

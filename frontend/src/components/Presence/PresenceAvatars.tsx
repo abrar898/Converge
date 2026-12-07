@@ -1,66 +1,29 @@
-interface User {
-  clientId: number
-  id: number
-  name: string
-  color: string
-}
+import { PresenceUser } from '../../services/yjs-provider'
+import { Avatar, colorFor } from '../ui'
 
-interface PresenceAvatarsProps {
-  users: User[]
-  currentUserId?: number
-}
+/** Avatar stack of people currently in the document (one per person, even with several tabs). */
+export default function PresenceAvatars({ users, currentUserId }: { users: PresenceUser[]; currentUserId?: number }) {
+  const unique = Array.from(new Map(users.map((u) => [u.id, u])).values())
+  const others = unique.filter((u) => u.id !== currentUserId)
+  if (others.length === 0) return null
 
-export default function PresenceAvatars({ users, currentUserId }: PresenceAvatarsProps) {
-  const otherUsers = users.filter((u) => u.id !== currentUserId)
-
-  if (otherUsers.length === 0) {
-    return (
-      <div className="flex items-center gap-2 text-[#ADB5BD] text-sm">
-        <div className="w-6 h-6 rounded-full bg-[#E9ECEF] flex items-center justify-center">
-          <svg className="w-3 h-3 text-[#ADB5BD]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
-          </svg>
-        </div>
-        <span className="hidden sm:inline">Only you</span>
-      </div>
-    )
-  }
-
-  const displayUsers = otherUsers.slice(0, 4)
-  const remainingCount = otherUsers.length - 4
+  const shown = others.slice(0, 3)
+  const extra = others.length - shown.length
+  const names = others.map((u) => u.name).join(', ')
 
   return (
-    <div className="flex items-center">
+    <div className="flex items-center" title={`Also here: ${names}`} aria-label={`Also editing: ${names}`}>
       <div className="flex -space-x-2">
-        {displayUsers.map((user) => (
-          <div
-            key={user.clientId}
-            className="relative group"
-          >
-            <div
-              className="w-8 h-8 rounded-full flex items-center justify-center text-white text-sm font-medium ring-2 ring-white shadow-sm transition-transform hover:scale-110 hover:z-10"
-              style={{ backgroundColor: user.color }}
-            >
-              {user.name.charAt(0).toUpperCase()}
-            </div>
-            {/* Tooltip */}
-            <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-2 py-1 bg-[#343A40] text-white text-xs rounded-lg opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap pointer-events-none z-20">
-              {user.name}
-              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-[#343A40]" />
-            </div>
-            {/* Online indicator */}
-            <div className="absolute bottom-0 right-0 w-2.5 h-2.5 bg-[#20C997] rounded-full ring-2 ring-white" />
-          </div>
+        {shown.map((u) => (
+          <span key={u.id} className="relative animate-pop-in">
+            <Avatar name={u.name} color={colorFor(u.name)} ring />
+            <span className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-[#0b0d14]" />
+          </span>
         ))}
-        {remainingCount > 0 && (
-          <div className="w-8 h-8 rounded-full flex items-center justify-center bg-[#E9ECEF] text-[#495057] text-xs font-medium ring-2 ring-white">
-            +{remainingCount}
-          </div>
+        {extra > 0 && (
+          <span className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-slate-200 text-xs font-semibold text-slate-600 ring-2 ring-white dark:bg-white/10 dark:text-slate-300 dark:ring-[#0b0d14]">+{extra}</span>
         )}
       </div>
-      <span className="ml-3 text-sm text-[#6C757D] hidden sm:inline">
-        {otherUsers.length} {otherUsers.length === 1 ? 'collaborator' : 'collaborators'} online
-      </span>
     </div>
   )
 }

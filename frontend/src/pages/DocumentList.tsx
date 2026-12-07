@@ -1,489 +1,300 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { useAuth } from '../hooks/useAuth'
 import { api } from '../services/api'
-import { useScrollAnimation } from '../hooks/useScrollAnimation'
+import { useAuth } from '../hooks/useAuth'
+import { Avatar, Icon, Logo, RoleChip, Spinner, colorFor, timeAgo } from '../components/ui'
 
-interface Document {
+interface Doc {
   id: string
   title: string
   owner: number
   owner_username: string
-  permission_level: string
+  permission_level: 'owner' | 'editor' | 'viewer' | null
   created_at: string
   updated_at: string
 }
 
-type FilterType = 'all' | 'owned' | 'shared'
-type SortType = 'updated' | 'created' | 'title'
+type Filter = 'all' | 'owned' | 'shared'
+type Sort = 'updated' | 'title' | 'created'
 
-function AnimatedSection({ children, className = '', delay = 0 }: { children: React.ReactNode; className?: string; delay?: number }) {
-  const { ref, isVisible } = useScrollAnimation({ threshold: 0.1 })
+function UserMenu() {
+  const { user, logout } = useAuth()
+  const [open, setOpen] = useState(false)
+  const ref = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const close = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false) }
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false) }
+    document.addEventListener('mousedown', close)
+    document.addEventListener('keydown', esc)
+    return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', esc) }
+  }, [open])
+
+  if (!user) return null
   return (
-    <div
-      ref={ref}
-      className={`animate-fade-up ${isVisible ? 'visible' : ''} ${className}`}
-      style={{ transitionDelay: `${delay}s` }}
-    >
-      {children}
+    <div className="relative" ref={ref}>
+      <button onClick={() => setOpen(!open)} aria-expanded={open} aria-haspopup="menu"
+        className="flex items-center gap-2 rounded-full p-1 pr-1 transition hover:bg-slate-100 sm:pr-3 dark:hover:bg-white/5">
+        <Avatar name={user.username} color={colorFor(user.username)} />
+        <span className="hidden text-sm font-medium sm:inline">{user.username}</span>
+      </button>
+      {open && (
+        <div role="menu" className="surface absolute right-0 top-full z-30 mt-2 w-56 p-1.5 animate-pop-in">
+          <div className="border-b border-slate-100 px-3 pb-2.5 pt-1.5 dark:border-white/5">
+            <p className="text-sm font-semibold">{user.username}</p>
+            <p className="truncate text-xs text-slate-500">{user.email || 'No email on file'}</p>
+          </div>
+          <button role="menuitem" onClick={() => logout()}
+            className="mt-1 flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/5">
+            <Icon name="logout" /> Sign out
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function DocCard({ doc, onDelete }: { doc: Doc; onDelete: (d: Doc) => void }) {
+  const isOwner = doc.permission_level === 'owner'
+  return (
+    <div className="group relative animate-fade-in">
+      <Link to={`/documents/${doc.id}`}
+        className="surface flex h-full flex-col overflow-hidden transition hover:-translate-y-0.5 hover:border-brand-200 hover:shadow-lift dark:hover:border-brand-500/30">
+        {/* Page preview */}
+        <div className="relative h-28 border-b border-slate-100 bg-gradient-to-b from-slate-50 to-white px-5 pt-4 dark:border-white/5 dark:from-white/[.03] dark:to-transparent">
+          <div className="space-y-2">
+            <div className="h-2.5 w-2/5 rounded bg-slate-300/80 dark:bg-white/15" />
+            <div className="h-1.5 w-11/12 rounded bg-slate-200 dark:bg-white/[.07]" />
+            <div className="h-1.5 w-4/5 rounded bg-slate-200 dark:bg-white/[.07]" />
+            <div className="h-1.5 w-3/5 rounded bg-slate-200 dark:bg-white/[.07]" />
+          </div>
+          <div className="absolute right-3 top-3"><RoleChip role={doc.permission_level} /></div>
+        </div>
+        <div className="flex flex-1 flex-col p-4">
+          <h3 className="line-clamp-2 font-semibold leading-snug text-slate-900 group-hover:text-brand-700 dark:text-white dark:group-hover:text-brand-300">
+            {doc.title || 'Untitled document'}
+          </h3>
+          <div className="mt-auto flex items-center gap-2 pt-4 text-xs text-slate-500 dark:text-slate-400">
+            <Avatar name={doc.owner_username} size="sm" color={colorFor(doc.owner_username)} />
+            <span className="truncate">{isOwner ? 'You' : doc.owner_username}</span>
+            <span aria-hidden="true">·</span>
+            <span className="shrink-0" title={new Date(doc.updated_at).toLocaleString()}>{timeAgo(doc.updated_at)}</span>
+          </div>
+        </div>
+      </Link>
+      {isOwner && (
+        <button onClick={() => onDelete(doc)} aria-label={`Delete ${doc.title}`}
+          className="icon-btn absolute bottom-3 right-3 h-8 w-8 bg-white/80 opacity-100 backdrop-blur hover:!bg-red-50 hover:!text-red-600 sm:opacity-0 sm:group-hover:opacity-100 sm:focus:opacity-100 dark:bg-transparent dark:hover:!bg-red-500/10">
+          <Icon name="trash" />
+        </button>
+      )}
+    </div>
+  )
+}
+
+function ConfirmDelete({ doc, onCancel, onConfirm, busy }: { doc: Doc; onCancel: () => void; onConfirm: () => void; busy: boolean }) {
+  useEffect(() => {
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') onCancel() }
+    document.addEventListener('keydown', esc)
+    return () => document.removeEventListener('keydown', esc)
+  }, [onCancel])
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/40 p-0 backdrop-blur-sm sm:items-center sm:p-4" onClick={onCancel}>
+      <div role="alertdialog" aria-modal="true" aria-labelledby="del-title" onClick={(e) => e.stopPropagation()}
+        className="surface w-full max-w-sm rounded-b-none p-6 animate-sheet-in sm:rounded-2xl sm:animate-pop-in">
+        <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-full bg-red-50 text-red-600 dark:bg-red-500/10"><Icon name="trash" className="h-5 w-5" /></div>
+        <h2 id="del-title" className="text-lg font-semibold">Delete this document?</h2>
+        <p className="mt-1.5 text-sm text-slate-500 dark:text-slate-400">
+          “{doc.title}” will be removed for you and everyone it is shared with. This cannot be undone.
+        </p>
+        <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <button className="btn-outline" onClick={onCancel}>Cancel</button>
+          <button className="btn-danger" onClick={onConfirm} disabled={busy}>{busy ? <Spinner className="h-4 w-4" /> : 'Delete'}</button>
+        </div>
+      </div>
     </div>
   )
 }
 
 export default function DocumentList() {
-  const [documents, setDocuments] = useState<Document[]>([])
-  const [loading, setLoading] = useState(true)
-  const [creating, setCreating] = useState(false)
-  const [searchQuery, setSearchQuery] = useState('')
-  const [filter, setFilter] = useState<FilterType>('all')
-  const [sortBy, setSortBy] = useState<SortType>('updated')
-  const [mounted, setMounted] = useState(false)
-  const { user, logout } = useAuth()
+  const { user } = useAuth()
   const navigate = useNavigate()
+  const [docs, setDocs] = useState<Doc[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [creating, setCreating] = useState(false)
+  const [query, setQuery] = useState('')
+  const [filter, setFilter] = useState<Filter>('all')
+  const [sort, setSort] = useState<Sort>('updated')
+  const [pendingDelete, setPendingDelete] = useState<Doc | null>(null)
+  const [deleting, setDeleting] = useState(false)
+  const searchRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    setMounted(true)
-    fetchDocuments()
+    api.get<Doc[]>('/api/documents/')
+      .then((r) => setDocs(r.data))
+      .catch(() => setError('Could not load your documents.'))
+      .finally(() => setLoading(false))
   }, [])
 
-  async function fetchDocuments() {
-    try {
-      const response = await api.get<Document[]>('/api/documents/')
-      setDocuments(response.data)
-    } catch (error) {
-      console.error('Failed to fetch documents:', error)
-    } finally {
-      setLoading(false)
+  // "/" focuses search, like most docs apps.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement).tagName
+      if (e.key === '/' && tag !== 'INPUT' && tag !== 'TEXTAREA') { e.preventDefault(); searchRef.current?.focus() }
     }
-  }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [])
 
-  const filteredDocuments = useMemo(() => {
-    let result = [...documents]
+  const counts = useMemo(() => ({
+    all: docs.length,
+    owned: docs.filter((d) => d.permission_level === 'owner').length,
+    shared: docs.filter((d) => d.permission_level !== 'owner').length,
+  }), [docs])
 
-    if (searchQuery) {
-      const query = searchQuery.toLowerCase()
-      result = result.filter(
-        (doc) =>
-          doc.title.toLowerCase().includes(query) ||
-          doc.owner_username.toLowerCase().includes(query)
-      )
-    }
+  const visible = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    return docs
+      .filter((d) => filter === 'all' || (filter === 'owned' ? d.permission_level === 'owner' : d.permission_level !== 'owner'))
+      .filter((d) => !q || d.title.toLowerCase().includes(q) || d.owner_username.toLowerCase().includes(q))
+      .sort((a, b) => sort === 'title' ? a.title.localeCompare(b.title)
+        : +new Date(sort === 'created' ? b.created_at : b.updated_at) - +new Date(sort === 'created' ? a.created_at : a.updated_at))
+  }, [docs, query, filter, sort])
 
-    if (filter === 'owned') {
-      result = result.filter((doc) => doc.permission_level === 'owner')
-    } else if (filter === 'shared') {
-      result = result.filter((doc) => doc.permission_level !== 'owner')
-    }
-
-    result.sort((a, b) => {
-      if (sortBy === 'updated') {
-        return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime()
-      } else if (sortBy === 'created') {
-        return new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-      } else {
-        return a.title.localeCompare(b.title)
-      }
-    })
-
-    return result
-  }, [documents, searchQuery, filter, sortBy])
-
-  async function createDocument() {
+  async function createDoc() {
     setCreating(true)
     try {
-      const response = await api.post<Document>('/api/documents/', {
-        title: 'Untitled Document',
-      })
-      navigate(`/documents/${response.data.id}`)
-    } catch (error) {
-      console.error('Failed to create document:', error)
-    } finally {
+      const { data } = await api.post<Doc>('/api/documents/', { title: 'Untitled document' })
+      navigate(`/documents/${data.id}`)
+    } catch {
+      setError('Could not create a document. Please try again.')
       setCreating(false)
     }
   }
 
-  async function deleteDocument(id: string, e: React.MouseEvent) {
-    e.preventDefault()
-    e.stopPropagation()
-    if (!confirm('Are you sure you want to delete this document?')) return
-
+  async function confirmDelete() {
+    if (!pendingDelete) return
+    setDeleting(true)
     try {
-      await api.delete(`/api/documents/${id}/`)
-      setDocuments(documents.filter((doc) => doc.id !== id))
-    } catch (error) {
-      console.error('Failed to delete document:', error)
+      await api.delete(`/api/documents/${pendingDelete.id}/`)
+      setDocs((all) => all.filter((d) => d.id !== pendingDelete.id))
+      setPendingDelete(null)
+    } catch {
+      setError('Could not delete that document.')
+    } finally {
+      setDeleting(false)
     }
   }
 
-  async function handleLogout() {
-    await logout()
-    navigate('/login')
-  }
-
-  function formatDate(dateString: string) {
-    const date = new Date(dateString)
-    const now = new Date()
-    const diffMs = now.getTime() - date.getTime()
-    const diffMins = Math.floor(diffMs / 60000)
-    const diffHours = Math.floor(diffMs / 3600000)
-    const diffDays = Math.floor(diffMs / 86400000)
-
-    if (diffMins < 1) return 'Just now'
-    if (diffMins < 60) return `${diffMins}m ago`
-    if (diffHours < 24) return `${diffHours}h ago`
-    if (diffDays < 7) return `${diffDays}d ago`
-
-    return date.toLocaleDateString('en-US', {
-      month: 'short',
-      day: 'numeric',
-    })
-  }
-
-  function getPermissionBadge(level: string) {
-    const styles = {
-      owner: 'badge-primary',
-      editor: 'badge-secondary',
-      viewer: 'badge-neutral',
-    }
-    return styles[level as keyof typeof styles] || styles.viewer
-  }
-
-  const recentDocuments = useMemo(() => {
-    return [...documents]
-      .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime())
-      .slice(0, 3)
-  }, [documents])
-
-  const stats = useMemo(() => ({
-    owned: documents.filter(d => d.permission_level === 'owner').length,
-    canEdit: documents.filter(d => d.permission_level === 'editor').length,
-    viewOnly: documents.filter(d => d.permission_level === 'viewer').length,
-    total: documents.length,
-  }), [documents])
+  const hour = new Date().getHours()
+  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening'
+  const tabs: { key: Filter; label: string }[] = [
+    { key: 'all', label: 'All' }, { key: 'owned', label: 'Mine' }, { key: 'shared', label: 'Shared with me' },
+  ]
 
   return (
-    <div className="min-h-screen bg-[#F8F9FA] relative overflow-hidden">
-      {/* Decorative circles */}
-      <div className="deco-circle deco-primary w-[600px] h-[600px] -top-80 -right-80 opacity-50" />
-      <div className="deco-circle deco-secondary w-[500px] h-[500px] -bottom-64 -left-64 opacity-50" />
-      <div className="deco-circle deco-primary w-[300px] h-[300px] top-1/3 left-1/4 opacity-30" />
-
-      {/* Header */}
-      <header className="relative z-10 bg-white/80 backdrop-blur-sm border-b border-[#E9ECEF]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4">
-          <div className="flex justify-between items-center">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-[#0B5ED7] flex items-center justify-center shadow-lg shadow-[#0B5ED7]/25">
-                <svg className="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-                </svg>
-              </div>
-              <h1 className="text-2xl font-bold text-[#343A40]">Converge</h1>
-            </div>
-            <div className="flex items-center gap-4">
-              <div className="flex items-center gap-3">
-                <div className="w-9 h-9 rounded-full bg-[#0B5ED7] flex items-center justify-center text-white text-sm font-semibold shadow-md">
-                  {user?.username?.charAt(0).toUpperCase()}
-                </div>
-                <span className="text-[#495057] hidden sm:block font-medium">{user?.username}</span>
-              </div>
-              <button
-                onClick={handleLogout}
-                className="text-[#6C757D] hover:text-[#343A40] transition-colors p-2 rounded-lg hover:bg-[#E9ECEF]"
-                title="Sign out"
-              >
-                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
-                </svg>
-              </button>
-            </div>
+    <div className="min-h-[100dvh] pb-24 sm:pb-12">
+      <header className="sticky top-0 z-20 border-b border-slate-200/70 bg-white/80 backdrop-blur-lg dark:border-white/5 dark:bg-[#0b0d14]/80">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
+          <Link to="/" aria-label="Converge home"><Logo /></Link>
+          <div className="flex items-center gap-2">
+            <button onClick={createDoc} disabled={creating} className="btn-primary hidden sm:inline-flex">
+              {creating ? <Spinner className="h-4 w-4" /> : <Icon name="plus" />} New document
+            </button>
+            <UserMenu />
           </div>
         </div>
       </header>
 
-      {/* Main content */}
-      <main className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        {/* Hero section */}
-        <div className={`text-center mb-10 transition-all duration-700 ${mounted ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-8'}`}>
-          <h2 className="text-4xl sm:text-5xl font-bold text-[#343A40] mb-4">
-            Welcome back, <span className="text-gradient-primary">{user?.username}</span>
-          </h2>
-          <p className="text-[#6C757D] text-lg max-w-2xl mx-auto">
-            Create, collaborate, and bring your ideas to life in real-time.
+      <main className="mx-auto max-w-6xl px-4 sm:px-6">
+        <section className="pb-6 pt-8 sm:pt-12">
+          <p className="text-sm font-medium text-brand-600 dark:text-brand-400">{greeting}, {user?.username}</p>
+          <h1 className="mt-1 font-serif text-3xl font-semibold tracking-tight text-slate-900 sm:text-4xl dark:text-white">Your documents</h1>
+          <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
+            {counts.owned} owned · {counts.shared} shared with you
           </p>
-        </div>
+        </section>
 
-        {/* Quick actions & Recent */}
-        {!loading && documents.length > 0 && (
-          <AnimatedSection className="mb-10">
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-              {/* Quick actions */}
-              <div className="card p-6">
-                <h3 className="text-lg font-semibold text-[#343A40] mb-4 flex items-center gap-2">
-                  <svg className="w-5 h-5 text-[#0B5ED7]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
-                  </svg>
-                  Quick Actions
-                </h3>
-                <div className="space-y-3">
-                  <button
-                    onClick={createDocument}
-                    disabled={creating}
-                    className="w-full flex items-center gap-3 p-3 rounded-xl bg-[#F8F9FA] hover:bg-[#E9ECEF] transition-colors text-left group"
-                  >
-                    <div className="w-10 h-10 rounded-lg bg-[#0B5ED7] flex items-center justify-center shadow-md shadow-[#0B5ED7]/20 group-hover:shadow-lg group-hover:shadow-[#0B5ED7]/30 transition-shadow">
-                      <svg className="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-                      </svg>
-                    </div>
-                    <div>
-                      <p className="text-[#343A40] font-medium">New Document</p>
-                      <p className="text-[#6C757D] text-sm">Start from scratch</p>
-                    </div>
-                  </button>
-                </div>
-              </div>
-
-              {/* Recent documents */}
-              <div className="lg:col-span-2 card p-6">
-                <h3 className="text-lg font-semibold text-[#343A40] mb-4 flex items-center gap-2">
-                  <svg className="w-5 h-5 text-[#20C997]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-                  </svg>
-                  Recently Edited
-                </h3>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  {recentDocuments.map((doc) => (
-                    <Link
-                      key={doc.id}
-                      to={`/documents/${doc.id}`}
-                      className="p-4 rounded-xl bg-[#F8F9FA] hover:bg-[#E9ECEF] transition-all group hover:shadow-md"
-                    >
-                      <div className="w-8 h-8 rounded-lg bg-[#0B5ED7]/10 flex items-center justify-center mb-3 group-hover:bg-[#0B5ED7]/20 transition-colors">
-                        <svg className="w-4 h-4 text-[#0B5ED7]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                        </svg>
-                      </div>
-                      <p className="text-[#343A40] font-medium truncate group-hover:text-[#0B5ED7] transition-colors">
-                        {doc.title}
-                      </p>
-                      <p className="text-[#ADB5BD] text-sm mt-1">{formatDate(doc.updated_at)}</p>
-                    </Link>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </AnimatedSection>
-        )}
-
-        {/* Search and filters */}
-        <AnimatedSection delay={0.1} className="mb-6">
-          <div className="flex flex-col sm:flex-row gap-4">
-            {/* Search */}
-            <div className="flex-1 relative">
-              <div className="absolute left-4 top-1/2 -translate-y-1/2 text-[#ADB5BD]">
-                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-                </svg>
-              </div>
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search documents..."
-                className="input-field pl-12"
-              />
-            </div>
-
-            {/* Filter buttons */}
-            <div className="flex gap-2">
-              <div className="flex rounded-xl bg-white p-1 shadow-sm border border-[#E9ECEF]">
-                {(['all', 'owned', 'shared'] as FilterType[]).map((f) => (
-                  <button
-                    key={f}
-                    onClick={() => setFilter(f)}
-                    className={`px-4 py-2 rounded-lg text-sm font-medium transition-all ${
-                      filter === f
-                        ? 'bg-[#0B5ED7] text-white shadow-md'
-                        : 'text-[#6C757D] hover:text-[#343A40] hover:bg-[#F8F9FA]'
-                    }`}
-                  >
-                    {f.charAt(0).toUpperCase() + f.slice(1)}
-                  </button>
-                ))}
-              </div>
-
-              {/* Sort dropdown */}
-              <select
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value as SortType)}
-                className="px-4 py-2 rounded-xl bg-white border border-[#E9ECEF] text-[#495057] focus:outline-none focus:border-[#0B5ED7] focus:ring-2 focus:ring-[#0B5ED7]/15 cursor-pointer shadow-sm"
-              >
-                <option value="updated">Last updated</option>
-                <option value="created">Date created</option>
-                <option value="title">Title A-Z</option>
-              </select>
-            </div>
-
-            {/* New document button */}
-            <button
-              onClick={createDocument}
-              disabled={creating}
-              className="btn-primary disabled:opacity-50 disabled:cursor-not-allowed group whitespace-nowrap"
-            >
-              <span className="flex items-center gap-2">
-                {creating ? (
-                  <>
-                    <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                    Creating...
-                  </>
-                ) : (
-                  <>
-                    <svg className="w-5 h-5 transition-transform group-hover:rotate-90" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-                    </svg>
-                    New
-                  </>
-                )}
-              </span>
-            </button>
+        {/* Toolbar */}
+        <div className="sticky top-16 z-10 -mx-4 mb-6 flex flex-col gap-3 bg-slate-50/90 px-4 py-3 backdrop-blur sm:mx-0 sm:flex-row sm:items-center sm:rounded-2xl sm:px-0 dark:bg-[#0b0d14]/90">
+          <div className="relative flex-1">
+            <Icon name="search" className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input ref={searchRef} type="search" placeholder="Search by title or owner" value={query}
+              onChange={(e) => setQuery(e.target.value)} className="input pl-10 pr-10" aria-label="Search documents" />
+            <kbd className="pointer-events-none absolute right-3 top-1/2 hidden -translate-y-1/2 rounded border border-slate-200 px-1.5 text-[11px] text-slate-400 sm:block dark:border-white/10">/</kbd>
           </div>
-        </AnimatedSection>
-
-        {/* Results count */}
-        <div className="flex items-center justify-between mb-4 text-[#6C757D] text-sm">
-          <span>
-            {filteredDocuments.length} document{filteredDocuments.length !== 1 ? 's' : ''}
-            {searchQuery && ` matching "${searchQuery}"`}
-          </span>
-        </div>
-
-        {/* Documents grid */}
-        {loading ? (
-          <div className="flex flex-col items-center justify-center py-20">
-            <div className="spinner mb-4" />
-            <p className="text-[#6C757D]">Loading your documents...</p>
-          </div>
-        ) : filteredDocuments.length === 0 ? (
-          <div className="text-center py-20">
-            <div className="w-24 h-24 mx-auto rounded-3xl bg-[#E9ECEF] flex items-center justify-center mb-6">
-              <svg className="w-12 h-12 text-[#ADB5BD]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-              </svg>
-            </div>
-            <h3 className="text-2xl font-semibold text-[#343A40] mb-2">
-              {searchQuery ? 'No documents found' : 'No documents yet'}
-            </h3>
-            <p className="text-[#6C757D] mb-6">
-              {searchQuery
-                ? 'Try a different search term'
-                : 'Create your first document to get started'}
-            </p>
-            {!searchQuery && (
-              <button
-                onClick={createDocument}
-                disabled={creating}
-                className="btn-primary disabled:opacity-50"
-              >
-                <span className="flex items-center gap-2">
-                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-                  </svg>
-                  Create your first document
-                </span>
-              </button>
-            )}
-          </div>
-        ) : (
-          <AnimatedSection delay={0.2}>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {filteredDocuments.map((doc, index) => (
-                <Link
-                  key={doc.id}
-                  to={`/documents/${doc.id}`}
-                  className={`card p-6 group stagger-${Math.min(index + 1, 5)}`}
-                >
-                  <div className="flex items-start justify-between mb-4">
-                    <div className="w-12 h-12 rounded-xl bg-[#0B5ED7]/10 flex items-center justify-center group-hover:bg-[#0B5ED7]/20 transition-colors">
-                      <svg className="w-6 h-6 text-[#0B5ED7]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                      </svg>
-                    </div>
-                    <span className={`${getPermissionBadge(doc.permission_level)}`}>
-                      {doc.permission_level}
-                    </span>
-                  </div>
-
-                  <h3 className="text-lg font-semibold text-[#343A40] mb-2 truncate group-hover:text-[#0B5ED7] transition-colors">
-                    {doc.title}
-                  </h3>
-
-                  <div className="flex items-center gap-2 text-sm text-[#6C757D] mb-4">
-                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
-                    </svg>
-                    <span>
-                      {doc.permission_level === 'owner' ? 'You' : doc.owner_username}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between pt-4 border-t border-[#E9ECEF]">
-                    <div className="flex items-center gap-2 text-sm text-[#ADB5BD]">
-                      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-                      </svg>
-                      <span>{formatDate(doc.updated_at)}</span>
-                    </div>
-
-                    {doc.permission_level === 'owner' && (
-                      <button
-                        onClick={(e) => deleteDocument(doc.id, e)}
-                        className="p-2 text-[#ADB5BD] hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors opacity-0 group-hover:opacity-100"
-                      >
-                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                        </svg>
-                      </button>
-                    )}
-                  </div>
-                </Link>
+          <div className="flex items-center gap-2">
+            <div className="flex flex-1 gap-1 overflow-x-auto rounded-xl bg-slate-200/60 p-1 scrollbar-none dark:bg-white/5" role="tablist">
+              {tabs.map((t) => (
+                <button key={t.key} role="tab" aria-selected={filter === t.key} onClick={() => setFilter(t.key)}
+                  className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-sm font-medium transition ${filter === t.key
+                    ? 'bg-white text-slate-900 shadow-sm dark:bg-white/10 dark:text-white' : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white'}`}>
+                  {t.label}<span className="text-xs text-slate-400">{counts[t.key]}</span>
+                </button>
               ))}
             </div>
-          </AnimatedSection>
+            <select value={sort} onChange={(e) => setSort(e.target.value as Sort)} aria-label="Sort documents"
+              className="input w-auto shrink-0 cursor-pointer py-2 pr-8">
+              <option value="updated">Last edited</option>
+              <option value="created">Newest</option>
+              <option value="title">A–Z</option>
+            </select>
+          </div>
+        </div>
+
+        {error && (
+          <div role="alert" className="mb-6 flex items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">
+            {error}
+            <button onClick={() => setError('')} className="icon-btn h-7 w-7 text-red-500" aria-label="Dismiss"><Icon name="x" /></button>
+          </div>
         )}
 
-        {/* Stats section */}
-        {documents.length > 0 && (
-          <AnimatedSection delay={0.3} className="mt-16">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 sm:gap-6">
-              <div className="card p-6 text-center">
-                <div className="text-3xl font-bold text-[#0B5ED7] mb-2">
-                  {stats.owned}
-                </div>
-                <div className="text-[#6C757D] text-sm">Created by You</div>
-              </div>
-              <div className="card p-6 text-center">
-                <div className="text-3xl font-bold text-[#20C997] mb-2">
-                  {stats.canEdit}
-                </div>
-                <div className="text-[#6C757D] text-sm">Can Edit</div>
-              </div>
-              <div className="card p-6 text-center">
-                <div className="text-3xl font-bold text-[#495057] mb-2">
-                  {stats.viewOnly}
-                </div>
-                <div className="text-[#6C757D] text-sm">View Only</div>
-              </div>
-              <div className="card p-6 text-center">
-                <div className="text-3xl font-bold text-gradient-primary mb-2">
-                  {stats.total}
-                </div>
-                <div className="text-[#6C757D] text-sm">Total Documents</div>
-              </div>
-            </div>
-          </AnimatedSection>
+        {loading ? (
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            {Array.from({ length: 8 }).map((_, i) => (
+              <div key={i} className="surface overflow-hidden"><div className="skeleton h-28 rounded-none" /><div className="space-y-3 p-4"><div className="skeleton h-4 w-3/4" /><div className="skeleton h-3 w-1/2" /></div></div>
+            ))}
+          </div>
+        ) : visible.length > 0 ? (
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            {filter !== 'shared' && !query && (
+              <button onClick={createDoc} disabled={creating}
+                className="hidden min-h-[13rem] flex-col items-center justify-center gap-3 rounded-2xl border-2 border-dashed border-slate-200 text-slate-500 transition hover:border-brand-400 hover:bg-brand-50/40 hover:text-brand-700 sm:flex dark:border-white/10 dark:hover:border-brand-500/50 dark:hover:bg-brand-500/5 dark:hover:text-brand-300">
+                <span className="flex h-11 w-11 items-center justify-center rounded-full bg-slate-100 dark:bg-white/5">{creating ? <Spinner className="h-4 w-4" /> : <Icon name="plus" className="h-5 w-5" />}</span>
+                <span className="text-sm font-semibold">Blank document</span>
+              </button>
+            )}
+            {visible.map((d) => <DocCard key={d.id} doc={d} onDelete={setPendingDelete} />)}
+          </div>
+        ) : (
+          <div className="surface flex flex-col items-center px-6 py-16 text-center">
+            <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-brand-50 text-brand-600 dark:bg-brand-500/10 dark:text-brand-300">
+              <Icon name={query ? 'search' : 'doc'} className="h-6 w-6" />
+            </span>
+            <h2 className="mt-4 text-lg font-semibold">{query ? 'No matches' : filter === 'shared' ? 'Nothing shared with you yet' : 'No documents yet'}</h2>
+            <p className="mt-1 max-w-sm text-sm text-slate-500 dark:text-slate-400">
+              {query ? `Nothing matches “${query}”. Try a different word.` : filter === 'shared'
+                ? 'When someone shares a document with you, it shows up here.'
+                : 'Create your first document and invite people to write with you.'}
+            </p>
+            {query
+              ? <button className="btn-outline mt-6" onClick={() => setQuery('')}>Clear search</button>
+              : filter !== 'shared' && <button className="btn-primary mt-6" onClick={createDoc} disabled={creating}><Icon name="plus" />New document</button>}
+          </div>
         )}
       </main>
+
+      {/* Mobile create button */}
+      <button onClick={createDoc} disabled={creating} aria-label="New document"
+        className="fixed bottom-[max(1.25rem,env(safe-area-inset-bottom))] right-5 z-30 flex h-14 w-14 items-center justify-center rounded-2xl bg-brand-600 text-white shadow-lg shadow-brand-600/30 transition active:scale-95 sm:hidden">
+        {creating ? <Spinner className="h-5 w-5" /> : <Icon name="plus" className="h-6 w-6" />}
+      </button>
+
+      {pendingDelete && (
+        <ConfirmDelete doc={pendingDelete} busy={deleting} onCancel={() => setPendingDelete(null)} onConfirm={confirmDelete} />
+      )}
     </div>
   )
 }

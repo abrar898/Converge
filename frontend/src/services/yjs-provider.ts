@@ -1,5 +1,10 @@
 import * as Y from 'yjs'
-import { Awareness } from 'y-protocols/awareness'
+import {
+  Awareness,
+  applyAwarenessUpdate,
+  encodeAwarenessUpdate,
+  removeAwarenessStates,
+} from 'y-protocols/awareness'
 import * as encoding from 'lib0/encoding'
 import * as decoding from 'lib0/decoding'
 import { WebSocketManager } from './websocket-manager'
@@ -15,28 +20,47 @@ const SyncMessageType = {
   SYNC_UPDATE: 2,
 } as const
 
+export interface PresenceUser {
+  clientId: number
+  id: number
+  name: string
+  color: string
+}
+
 export interface DjangoYjsProviderOptions {
   documentId: string
   doc: Y.Doc
   awareness?: Awareness
   onSynced?: (synced: boolean) => void
   onConnectionChange?: (connected: boolean) => void
+  onPresence?: (users: PresenceUser[]) => void
 }
 
+/**
+ * Connects a Y.Doc to the Django Channels consumer.
+ *
+ * Document sync follows y-protocols framing. Awareness (cursors, selections)
+ * is sent as [AWARENESS, varUint8Array(update)] and relayed by the server to
+ * everyone else in the room. The server also pushes an authoritative JSON
+ * presence list, which drives the avatar stack.
+ */
 export class DjangoYjsProvider {
   private wsManager: WebSocketManager
   private doc: Y.Doc
   private documentId: string
   awareness: Awareness
-  private synced = false
+  synced = false
   private onSynced?: (synced: boolean) => void
   private onConnectionChange?: (connected: boolean) => void
+  private onPresence?: (users: PresenceUser[]) => void
+  private destroyed = false
 
   constructor(options: DjangoYjsProviderOptions) {
     this.documentId = options.documentId
     this.doc = options.doc
     this.onSynced = options.onSynced
     this.onConnectionChange = options.onConnectionChange
+    this.onPresence = options.onPresence
     this.awareness = options.awareness ?? new Awareness(this.doc)
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -44,12 +68,13 @@ export class DjangoYjsProvider {
 
     this.wsManager = new WebSocketManager({
       url: wsUrl,
-      onMessage: this.handleMessage.bind(this),
-      onStatusChange: this.handleStatusChange.bind(this),
+      onMessage: this.handleMessage,
+      onStatusChange: this.handleStatusChange,
     })
 
-    this.doc.on('update', this.handleDocUpdate.bind(this))
-    this.awareness.on('update', this.handleAwarenessUpdate.bind(this))
+    this.doc.on('update', this.handleDocUpdate)
+    this.awareness.on('update', this.handleAwarenessUpdate)
+    window.addEventListener('beforeunload', this.handleUnload)
   }
 
   connect(): void {
@@ -57,22 +82,38 @@ export class DjangoYjsProvider {
   }
 
   disconnect(): void {
+    if (this.destroyed) return
+    this.destroyed = true
+    removeAwarenessStates(this.awareness, [this.doc.clientID], 'local')
+    this.doc.off('update', this.handleDocUpdate)
+    this.awareness.off('update', this.handleAwarenessUpdate)
+    window.removeEventListener('beforeunload', this.handleUnload)
     this.wsManager.disconnect()
     this.awareness.destroy()
   }
 
-  private handleStatusChange(connected: boolean): void {
+  private handleUnload = () => {
+    removeAwarenessStates(this.awareness, [this.doc.clientID], 'window unload')
+  }
+
+  private handleStatusChange = (connected: boolean): void => {
     this.onConnectionChange?.(connected)
 
     if (connected) {
       this.sendSyncStep1()
+      this.broadcastLocalAwareness()
     } else {
       this.synced = false
       this.onSynced?.(false)
+      // Drop everyone else's cursors; they come back on reconnect.
+      const others = Array.from(this.awareness.getStates().keys()).filter(
+        (id) => id !== this.doc.clientID,
+      )
+      removeAwarenessStates(this.awareness, others, 'connection closed')
     }
   }
 
-  private handleMessage(data: ArrayBuffer | string): void {
+  private handleMessage = (data: ArrayBuffer | string): void => {
     if (typeof data === 'string') {
       this.handleTextMessage(data)
     } else {
@@ -83,18 +124,8 @@ export class DjangoYjsProvider {
   private handleTextMessage(data: string): void {
     try {
       const message = JSON.parse(data)
-
-      if (message.type === 'presence') {
-        // Handle presence updates from server
-      } else if (message.type === 'cursor') {
-        // Handle cursor updates
-        const { clientId, userId, username, cursor } = message
-        const states = this.awareness.getStates()
-        const existingState = states.get(clientId) || {}
-        this.awareness.setLocalStateField('remoteUsers', {
-          ...(existingState as Record<string, unknown>).remoteUsers as Record<string, unknown> || {},
-          [clientId]: { userId, username, cursor },
-        })
+      if (message.type === 'presence' && Array.isArray(message.users)) {
+        this.onPresence?.(message.users as PresenceUser[])
       }
     } catch {
       // Ignore invalid JSON
@@ -103,86 +134,82 @@ export class DjangoYjsProvider {
 
   private handleBinaryMessage(data: Uint8Array): void {
     if (data.length < 2) return
+    const decoder = decoding.createDecoder(data)
+    const messageType = decoding.readVarUint(decoder)
 
-    const messageType = data[0]
-
-    if (messageType === MessageType.SYNC) {
-      this.handleSyncMessage(data)
-    } else if (messageType === MessageType.AWARENESS) {
-      this.handleAwarenessMessage(data)
+    try {
+      if (messageType === MessageType.SYNC) {
+        this.handleSyncMessage(decoder)
+      } else if (messageType === MessageType.AWARENESS) {
+        const update = decoding.readVarUint8Array(decoder)
+        const before = new Set(this.awareness.getStates().keys())
+        applyAwarenessUpdate(this.awareness, update, 'server')
+        // Someone new joined: tell them about us.
+        const joined = Array.from(this.awareness.getStates().keys()).some((id) => !before.has(id))
+        if (joined) this.broadcastLocalAwareness()
+      }
+    } catch {
+      // Malformed frame; ignore.
     }
   }
 
-  private handleSyncMessage(data: Uint8Array): void {
-    const syncType = data[1]
-    const payload = data.slice(2)
+  private handleSyncMessage(decoder: decoding.Decoder): void {
+    // Wire format (y-protocols): [SYNC, syncType, varuint(len), payload]
+    const syncType = decoding.readVarUint(decoder)
+    const payload = decoding.readVarUint8Array(decoder)
 
     if (syncType === SyncMessageType.SYNC_STEP_1) {
-      // Server is requesting our state
-      const stateVector = payload
-      const update = Y.encodeStateAsUpdate(this.doc, stateVector)
-      this.sendSyncStep2(update)
+      // Server sent its state vector: reply with what it is missing.
+      this.sendSync(SyncMessageType.SYNC_STEP_2, Y.encodeStateAsUpdate(this.doc, payload))
     } else if (syncType === SyncMessageType.SYNC_STEP_2) {
-      // Server sent its state
       Y.applyUpdate(this.doc, payload, 'server')
-      this.synced = true
-      this.onSynced?.(true)
+      if (!this.synced) {
+        this.synced = true
+        this.onSynced?.(true)
+      }
     } else if (syncType === SyncMessageType.SYNC_UPDATE) {
-      // Server sent an update
       Y.applyUpdate(this.doc, payload, 'server')
     }
   }
 
-  private handleAwarenessMessage(_data: Uint8Array): void {
-    // Handle awareness protocol messages
-  }
-
-  private handleDocUpdate(update: Uint8Array, origin: unknown): void {
+  private handleDocUpdate = (update: Uint8Array, origin: unknown): void => {
     if (origin === 'server') return
-
-    const encoder = encoding.createEncoder()
-    encoding.writeVarUint(encoder, MessageType.SYNC)
-    encoding.writeVarUint(encoder, SyncMessageType.SYNC_UPDATE)
-    encoding.writeVarUint8Array(encoder, update)
-
-    this.wsManager.send(encoding.toUint8Array(encoder))
+    this.sendSync(SyncMessageType.SYNC_UPDATE, update)
   }
 
-  private handleAwarenessUpdate({ added, updated, removed }: { added: number[], updated: number[], removed: number[] }): void {
-    const changedClients = [...added, ...updated, ...removed]
-    if (changedClients.length === 0) return
+  private handleAwarenessUpdate = (
+    { added, updated, removed }: { added: number[]; updated: number[]; removed: number[] },
+    origin: unknown,
+  ): void => {
+    if (origin === 'server') return
+    const changed = [...added, ...updated, ...removed]
+    if (changed.length === 0) return
+    this.sendAwareness(changed)
+  }
 
-    const message = JSON.stringify({
-      type: 'awareness',
-      state: this.awareness.getLocalState(),
-    })
-    this.wsManager.send(message)
+  private broadcastLocalAwareness(): void {
+    if (this.awareness.getLocalState() !== null) {
+      this.sendAwareness([this.doc.clientID])
+    }
+  }
+
+  private sendAwareness(clients: number[]): void {
+    const encoder = encoding.createEncoder()
+    encoding.writeVarUint(encoder, MessageType.AWARENESS)
+    encoding.writeVarUint8Array(encoder, encodeAwarenessUpdate(this.awareness, clients))
+    this.wsManager.send(encoding.toUint8Array(encoder))
   }
 
   private sendSyncStep1(): void {
-    const encoder = encoding.createEncoder()
-    encoding.writeVarUint(encoder, MessageType.SYNC)
-    encoding.writeVarUint(encoder, SyncMessageType.SYNC_STEP_1)
-    encoding.writeVarUint8Array(encoder, Y.encodeStateVector(this.doc))
-
-    this.wsManager.send(encoding.toUint8Array(encoder))
+    this.sendSync(SyncMessageType.SYNC_STEP_1, Y.encodeStateVector(this.doc))
   }
 
-  private sendSyncStep2(update: Uint8Array): void {
+  private sendSync(type: number, payload: Uint8Array): void {
     const encoder = encoding.createEncoder()
     encoding.writeVarUint(encoder, MessageType.SYNC)
-    encoding.writeVarUint(encoder, SyncMessageType.SYNC_STEP_2)
-    encoding.writeVarUint8Array(encoder, update)
-
+    encoding.writeVarUint(encoder, type)
+    encoding.writeVarUint8Array(encoder, payload)
     this.wsManager.send(encoding.toUint8Array(encoder))
-  }
-
-  sendCursorUpdate(cursor: { anchor: number; head: number } | null): void {
-    const message = JSON.stringify({
-      type: 'cursor',
-      cursor,
-    })
-    this.wsManager.send(message)
   }
 
   setLocalUser(user: { id: number; name: string; color: string }): void {

@@ -27,7 +27,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   async function checkAuth() {
     try {
-      const response = await api.get('/api/auth/me/')
+      const response = await api.get<User>('/api/auth/me/')
       setUser(response.data)
     } catch {
       setUser(null)
@@ -39,14 +39,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   async function login(username: string, password: string) {
     // Clear cached CSRF token since session will change
     api.clearCsrfToken()
-    const response = await api.post('/api/auth/login/', { username, password })
+    const response = await api.post<User>('/api/auth/login/', { username, password })
     setUser(response.data)
   }
 
   async function register(username: string, password: string, email?: string) {
     // Clear cached CSRF token since session will change
     api.clearCsrfToken()
-    const response = await api.post('/api/auth/register/', { username, password, email })
+    const response = await api.post<User>('/api/auth/register/', { username, password, email })
     setUser(response.data)
   }
 

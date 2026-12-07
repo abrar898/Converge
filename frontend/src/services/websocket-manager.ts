@@ -34,6 +34,14 @@ export class WebSocketManager {
     if (this.ws?.readyState === WebSocket.OPEN) return
 
     this.shouldReconnect = true
+    window.addEventListener('online', this.handleOnline)
+    this.createConnection()
+  }
+
+  private handleOnline = (): void => {
+    if (!this.shouldReconnect || this.isConnected) return
+    if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout)
+    this.reconnectAttempts = 0
     this.createConnection()
   }
 
@@ -100,7 +108,7 @@ export class WebSocketManager {
       this.ws.send(data)
     } else {
       if (data instanceof Uint8Array) {
-        this.messageQueue.push(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength))
+        this.messageQueue.push(data.slice().buffer as ArrayBuffer)
       } else if (data instanceof ArrayBuffer) {
         this.messageQueue.push(data)
       } else {
@@ -117,7 +125,12 @@ export class WebSocketManager {
       this.reconnectTimeout = null
     }
 
+    window.removeEventListener('online', this.handleOnline)
+
     if (this.ws) {
+      this.ws.onopen = null
+      this.ws.onclose = null
+      this.ws.onmessage = null
       this.ws.close()
       this.ws = null
     }

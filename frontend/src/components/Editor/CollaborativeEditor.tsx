@@ -1,5 +1,5 @@
-import { useEffect } from 'react'
-import { useEditor, EditorContent } from '@tiptap/react'
+import { useEffect, useState } from 'react'
+import { EditorContent, useEditor } from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
 import Collaboration from '@tiptap/extension-collaboration'
 import CollaborationCursor from '@tiptap/extension-collaboration-cursor'
@@ -7,105 +7,69 @@ import Placeholder from '@tiptap/extension-placeholder'
 import * as Y from 'yjs'
 import { DjangoYjsProvider } from '../../services/yjs-provider'
 import EditorToolbar from './EditorToolbar'
+import { colorFor } from '../ui'
 
-interface User {
-  id?: number
-  username?: string
-}
-
-interface CollaborativeEditorProps {
+interface Props {
   ydoc: Y.Doc
   provider: DjangoYjsProvider
-  user: User | null
-  editable?: boolean
+  user: { id: number; username: string } | null
+  editable: boolean
 }
 
-const COLORS = [
-  '#FF6B6B', '#4ECDC4', '#45B7D1', '#96CEB4',
-  '#FFEAA7', '#DDA0DD', '#98D8C8', '#F7DC6F',
-  '#BB8FCE', '#85C1E9', '#F8B500', '#00CED1',
-]
-
-function getUserColor(userId: number | undefined): string {
-  if (!userId) return COLORS[0]
-  return COLORS[userId % COLORS.length]
+function countWords(text: string) {
+  const words = text.trim().match(/\S+/g)
+  return words ? words.length : 0
 }
 
-export default function CollaborativeEditor({
-  ydoc,
-  provider,
-  user,
-  editable = true,
-}: CollaborativeEditorProps) {
+export default function CollaborativeEditor({ ydoc, provider, user, editable }: Props) {
+  const [stats, setStats] = useState({ words: 0, chars: 0 })
+  const name = user?.username ?? 'Guest'
+
   const editor = useEditor({
     extensions: [
-      StarterKit.configure({
-        history: false,
-      }),
+      StarterKit.configure({ history: false }), // Yjs provides collaborative undo.
       Placeholder.configure({
-        placeholder: ({ node }) => {
-          if (node.type.name === 'heading') {
-            return "What's the title?"
-          }
-          return 'Start writing something amazing...'
-        },
+        placeholder: ({ node }) => (node.type.name === 'heading' ? 'Heading' : 'Start writing, or paste something in…'),
       }),
-      Collaboration.configure({
-        document: ydoc,
-      }),
-      CollaborationCursor.configure({
-        provider: provider as unknown as { awareness: { setLocalStateField: (key: string, value: unknown) => void } },
-        user: {
-          name: user?.username || 'Anonymous',
-          color: getUserColor(user?.id),
-        },
-      }),
+      Collaboration.configure({ document: ydoc }),
+      CollaborationCursor.configure({ provider, user: { name, color: colorFor(name) } }),
     ],
     editable,
     editorProps: {
       attributes: {
-        class: 'prose prose-sm sm:prose lg:prose-lg max-w-none focus:outline-none min-h-[400px] px-8 py-6',
+        class: 'prose prose-slate max-w-none dark:prose-invert prose-headings:font-semibold prose-a:text-brand-600 prose-blockquote:border-brand-400 sm:prose-lg focus:outline-none',
+        'aria-label': 'Document body',
       },
     },
-  })
+    onCreate: ({ editor }) => setStats({ words: countWords(editor.getText()), chars: editor.getText().length }),
+    onUpdate: ({ editor }) => setStats({ words: countWords(editor.getText()), chars: editor.getText().length }),
+  }, [ydoc, provider])
+
+  useEffect(() => { editor?.setEditable(editable) }, [editor, editable])
 
   useEffect(() => {
-    if (editor) {
-      editor.setEditable(editable)
-    }
-  }, [editor, editable])
+    if (user) provider.setLocalUser({ id: user.id, name, color: colorFor(name) })
+  }, [provider, user, name])
 
-  useEffect(() => {
-    if (provider && user) {
-      provider.setLocalUser({
-        id: user.id || 0,
-        name: user.username || 'Anonymous',
-        color: getUserColor(user.id),
-      })
-    }
-  }, [provider, user])
+  const minutes = Math.max(1, Math.round(stats.words / 220))
 
   return (
-    <div className="flex flex-col h-full">
-      {editable && <EditorToolbar editor={editor} />}
-      <div className="flex-1 overflow-auto">
+    <>
+      {editable && (
+        <div className="sticky top-14 z-10 border-b border-slate-200/70 bg-white/85 backdrop-blur-lg sm:top-16 dark:border-white/5 dark:bg-[#0b0d14]/85">
+          <EditorToolbar editor={editor} />
+        </div>
+      )}
+      <div className="mx-auto w-full max-w-3xl px-5 pb-28 pt-8 sm:px-10 sm:pt-14">
         <EditorContent editor={editor} />
       </div>
-      {/* Word count */}
-      <div className="px-4 py-2 border-t border-gray-200 bg-gray-50 text-xs text-gray-500 flex items-center justify-between">
-        <div className="flex items-center gap-4">
-          <span>
-            {editor?.storage.characterCount?.words?.() || 0} words
-          </span>
-          <span>
-            {editor?.storage.characterCount?.characters?.() || 0} characters
-          </span>
+      <footer className="pointer-events-none fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 z-10 -translate-x-1/2">
+        <div className="pointer-events-auto flex items-center gap-3 rounded-full border border-slate-200/80 bg-white/90 px-4 py-1.5 text-xs text-slate-500 shadow-soft backdrop-blur dark:border-white/10 dark:bg-[#12151f]/90 dark:text-slate-400">
+          <span><b className="font-semibold text-slate-700 dark:text-slate-200">{stats.words.toLocaleString()}</b> words</span>
+          <span className="hidden sm:inline">{stats.chars.toLocaleString()} characters</span>
+          <span>{minutes} min read</span>
         </div>
-        <div className="flex items-center gap-2">
-          <span className="text-gray-400">Collaborative editing enabled</span>
-          <div className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
-        </div>
-      </div>
-    </div>
+      </footer>
+    </>
   )
 }

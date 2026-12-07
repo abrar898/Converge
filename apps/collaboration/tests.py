@@ -1,5 +1,5 @@
 import json
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase
 from django.contrib.auth.models import User
 from channels.testing import WebsocketCommunicator
 from channels.db import database_sync_to_async
@@ -148,3 +148,86 @@ class PermissionTests(TestCase):
         self.assertIsNone(
             get_user_permission_level(self.stranger, self.document)
         )
+
+
+class RealtimeSyncTests(TransactionTestCase):
+    """Two clients editing the same document over WebSockets."""
+
+    def setUp(self):
+        from apps.collaboration.protocol import protocol_handler, presence_service
+        protocol_handler._docs.clear()
+        presence_service._presence.clear()
+        self.owner = User.objects.create_user(username='owner', password='x')
+        self.editor = User.objects.create_user(username='editor', password='x')
+        self.viewer = User.objects.create_user(username='viewer', password='x')
+        self.document = Document.objects.create(title='Doc', owner=self.owner)
+        DocumentAccess.objects.create(document=self.document, user=self.editor, permission_level='editor')
+        DocumentAccess.objects.create(document=self.document, user=self.viewer, permission_level='viewer')
+
+    def _client(self, user):
+        from apps.collaboration.consumers import DocumentCollaborationConsumer
+        comm = WebsocketCommunicator(
+            DocumentCollaborationConsumer.as_asgi(), f'/ws/docs/{self.document.id}/'
+        )
+        comm.scope['user'] = user
+        comm.scope['url_route'] = {'kwargs': {'document_id': str(self.document.id)}}
+        return comm
+
+    async def _next_binary(self, comm):
+        while True:
+            msg = await comm.receive_output(timeout=2)
+            if msg.get('bytes'):
+                return msg['bytes']
+
+    async def test_edit_reaches_other_client_and_persists(self):
+        from pycrdt import Doc, Text
+        from apps.collaboration.protocol import SyncMessageType, decode_sync_payload, encode_sync
+
+        a, b = self._client(self.owner), self._client(self.editor)
+        self.assertTrue((await a.connect())[0])
+        self.assertTrue((await b.connect())[0])
+        step1 = await self._next_binary(a)
+        self.assertEqual(step1[1], SyncMessageType.SYNC_STEP_1)
+        await self._next_binary(b)
+
+        doc = Doc()
+        doc['default'] = text = Text()
+        updates = []
+        doc.observe(lambda e: updates.append(e.update))
+        text += 'hello world'
+        await a.send_to(bytes_data=encode_sync(SyncMessageType.SYNC_UPDATE, updates[-1]))
+
+        received = await self._next_binary(b)
+        self.assertEqual(received[1], SyncMessageType.SYNC_UPDATE)
+        other = Doc()
+        other['default'] = other_text = Text()
+        other.apply_update(decode_sync_payload(received))
+        self.assertEqual(str(other_text), 'hello world')
+
+        await a.disconnect()
+        await b.disconnect()
+        snapshot = await database_sync_to_async(
+            lambda: bytes(Document.objects.get(id=self.document.id).current_snapshot)
+        )()
+        restored = Doc()
+        restored['default'] = restored_text = Text()
+        restored.apply_update(snapshot)
+        self.assertEqual(str(restored_text), 'hello world')
+
+    async def test_viewer_cannot_edit(self):
+        from pycrdt import Doc, Text
+        from apps.collaboration.protocol import SyncMessageType, encode_sync, protocol_handler
+
+        v = self._client(self.viewer)
+        self.assertTrue((await v.connect())[0])
+        doc = Doc()
+        doc['default'] = text = Text()
+        updates = []
+        doc.observe(lambda e: updates.append(e.update))
+        text += 'nope'
+        await v.send_to(bytes_data=encode_sync(SyncMessageType.SYNC_UPDATE, updates[-1]))
+        await v.receive_nothing(timeout=0.3) or True
+        server_doc = protocol_handler.get_or_create_doc(str(self.document.id))
+        server_doc['default'] = server_text = Text()
+        self.assertEqual(str(server_text), '')
+        await v.disconnect()

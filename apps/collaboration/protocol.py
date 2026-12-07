@@ -1,14 +1,16 @@
 """
-Yjs sync and awareness protocol handling.
+Yjs sync and awareness protocol handling (server side).
 
-Message types:
-- 0: Sync (0=step1, 1=step2, 2=update)
-- 1: Awareness
+Wire format matches y-protocols: every sync message is
+    [MessageType.SYNC, SyncMessageType, varuint(len(payload)), payload]
+so the browser's lib0 encoder/decoder and this module agree.
+
+CRDT state is held with pycrdt (the maintained Rust bindings for Yrs).
 """
-import struct
 from enum import IntEnum
-from typing import Optional, Dict, Any
-import y_py as Y
+from typing import Any, Dict, Optional, Tuple
+
+from pycrdt import Doc
 
 
 class MessageType(IntEnum):
@@ -22,7 +24,7 @@ class SyncMessageType(IntEnum):
     SYNC_UPDATE = 2
 
 
-def read_var_uint(data: bytes, offset: int) -> tuple[int, int]:
+def read_var_uint(data: bytes, offset: int) -> Tuple[int, int]:
     """Read a variable-length unsigned integer from bytes."""
     result = 0
     shift = 0
@@ -45,154 +47,107 @@ def write_var_uint(value: int) -> bytes:
         result.append((value & 0x7F) | 0x80)
         value >>= 7
     result.append(value & 0x7F)
-    return bytes(result) if result else b'\x00'
+    return bytes(result)
+
+
+def read_var_bytes(data: bytes, offset: int) -> bytes:
+    """Read a length-prefixed byte array."""
+    length, offset = read_var_uint(data, offset)
+    if offset + length > len(data):
+        raise ValueError("Truncated payload")
+    return bytes(data[offset:offset + length])
+
+
+def encode_sync(sync_type: int, payload: bytes) -> bytes:
+    return bytes([MessageType.SYNC, sync_type]) + write_var_uint(len(payload)) + payload
+
+
+def decode_sync_payload(message: bytes) -> bytes:
+    """Return the payload of a sync message (after type bytes and length)."""
+    return read_var_bytes(message, 2)
 
 
 class YjsProtocolHandler:
-    """Handles Yjs sync and awareness protocol messages."""
+    """Keeps one in-memory CRDT document per open document id."""
 
     def __init__(self):
-        self._docs: Dict[str, Y.YDoc] = {}
+        self._docs: Dict[str, Doc] = {}
 
-    def get_or_create_doc(self, doc_id: str, initial_state: Optional[bytes] = None) -> Y.YDoc:
-        """Get or create a Y.Doc for the given document ID."""
+    def get_or_create_doc(self, doc_id: str, initial_state: Optional[bytes] = None) -> Doc:
         if doc_id not in self._docs:
-            doc = Y.YDoc()
+            doc = Doc()
             if initial_state:
                 try:
-                    Y.apply_update(doc, initial_state)
+                    doc.apply_update(initial_state)
                 except Exception:
                     pass
             self._docs[doc_id] = doc
         return self._docs[doc_id]
 
     def remove_doc(self, doc_id: str):
-        """Remove a document from the handler."""
-        if doc_id in self._docs:
-            del self._docs[doc_id]
+        self._docs.pop(doc_id, None)
 
     def get_state_vector(self, doc_id: str) -> bytes:
-        """Get the state vector for a document."""
-        doc = self.get_or_create_doc(doc_id)
-        return Y.encode_state_vector(doc)
+        return self.get_or_create_doc(doc_id).get_state()
 
     def get_state(self, doc_id: str) -> bytes:
-        """Get the full state for a document."""
-        doc = self.get_or_create_doc(doc_id)
-        return Y.encode_state_as_update(doc)
+        return self.get_or_create_doc(doc_id).get_update()
 
-    def apply_update(self, doc_id: str, update: bytes) -> bytes:
-        """Apply an update to a document and return the new state."""
-        doc = self.get_or_create_doc(doc_id)
-        Y.apply_update(doc, update)
-        return Y.encode_state_as_update(doc)
+    def apply_update(self, doc_id: str, update: bytes) -> None:
+        self.get_or_create_doc(doc_id).apply_update(update)
 
     def encode_sync_step1(self, doc_id: str) -> bytes:
-        """Encode a sync step 1 message (state vector request)."""
-        state_vector = self.get_state_vector(doc_id)
-        return bytes([MessageType.SYNC, SyncMessageType.SYNC_STEP_1]) + state_vector
+        return encode_sync(SyncMessageType.SYNC_STEP_1, self.get_state_vector(doc_id))
 
     def encode_sync_step2(self, doc_id: str, state_vector: Optional[bytes] = None) -> bytes:
-        """Encode a sync step 2 message (state diff)."""
         doc = self.get_or_create_doc(doc_id)
-        if state_vector:
-            update = Y.encode_state_as_update(doc, state_vector)
-        else:
-            update = Y.encode_state_as_update(doc)
-        return bytes([MessageType.SYNC, SyncMessageType.SYNC_STEP_2]) + update
+        update = doc.get_update(state_vector) if state_vector else doc.get_update()
+        return encode_sync(SyncMessageType.SYNC_STEP_2, update)
 
     def encode_update(self, update: bytes) -> bytes:
-        """Encode an update message."""
-        return bytes([MessageType.SYNC, SyncMessageType.SYNC_UPDATE]) + update
+        return encode_sync(SyncMessageType.SYNC_UPDATE, update)
 
     def process_message(self, doc_id: str, message: bytes) -> Optional[bytes]:
-        """
-        Process a Yjs protocol message and return a response if needed.
-        Returns None if no response is needed.
-        """
-        if len(message) < 2:
-            return None
-
-        msg_type = message[0]
-
-        if msg_type == MessageType.SYNC:
-            return self._process_sync_message(doc_id, message)
-        elif msg_type == MessageType.AWARENESS:
-            return None
-
-        return None
-
-    def _process_sync_message(self, doc_id: str, message: bytes) -> Optional[bytes]:
-        """Process a sync message."""
-        if len(message) < 2:
+        """Process a protocol message; return a reply if one is needed."""
+        if len(message) < 2 or message[0] != MessageType.SYNC:
             return None
 
         sync_type = message[1]
-        payload = message[2:]
+        payload = decode_sync_payload(message)
 
         if sync_type == SyncMessageType.SYNC_STEP_1:
-            return self.encode_sync_step2(doc_id, payload if payload else None)
-
-        elif sync_type == SyncMessageType.SYNC_STEP_2:
+            return self.encode_sync_step2(doc_id, payload or None)
+        if sync_type in (SyncMessageType.SYNC_STEP_2, SyncMessageType.SYNC_UPDATE):
             if payload:
                 self.apply_update(doc_id, payload)
-            return None
-
-        elif sync_type == SyncMessageType.SYNC_UPDATE:
-            if payload:
-                self.apply_update(doc_id, payload)
-            return None
-
         return None
 
 
 class PresenceService:
-    """Manages user presence and cursor positions."""
+    """Tracks who is connected to each document."""
 
     def __init__(self):
         self._presence: Dict[str, Dict[int, Dict[str, Any]]] = {}
 
     def add_user(self, doc_id: str, client_id: int, user_data: Dict[str, Any]):
-        """Add a user to the presence list."""
-        if doc_id not in self._presence:
-            self._presence[doc_id] = {}
-        self._presence[doc_id][client_id] = user_data
+        self._presence.setdefault(doc_id, {})[client_id] = user_data
 
     def remove_user(self, doc_id: str, client_id: int):
-        """Remove a user from the presence list."""
-        if doc_id in self._presence and client_id in self._presence[doc_id]:
-            del self._presence[doc_id][client_id]
-            if not self._presence[doc_id]:
+        users = self._presence.get(doc_id)
+        if users and client_id in users:
+            del users[client_id]
+            if not users:
                 del self._presence[doc_id]
 
     def update_user(self, doc_id: str, client_id: int, user_data: Dict[str, Any]):
-        """Update a user's presence data."""
         if doc_id in self._presence:
-            if client_id in self._presence[doc_id]:
-                self._presence[doc_id][client_id].update(user_data)
-            else:
-                self._presence[doc_id][client_id] = user_data
+            self._presence[doc_id].setdefault(client_id, {}).update(user_data)
 
     def get_users(self, doc_id: str) -> Dict[int, Dict[str, Any]]:
-        """Get all users present in a document."""
         return self._presence.get(doc_id, {})
 
-    def encode_awareness_update(self, doc_id: str, client_id: int, user_data: Dict[str, Any]) -> bytes:
-        """Encode an awareness update message."""
-        import json
-        data = json.dumps({
-            'clientId': client_id,
-            'state': user_data
-        }).encode('utf-8')
-        return bytes([MessageType.AWARENESS]) + write_var_uint(len(data)) + data
-
-    def encode_full_awareness(self, doc_id: str) -> bytes:
-        """Encode full awareness state for all users."""
-        import json
-        users = self.get_users(doc_id)
-        states = [{'clientId': cid, 'state': data} for cid, data in users.items()]
-        data = json.dumps(states).encode('utf-8')
-        return bytes([MessageType.AWARENESS]) + write_var_uint(len(data)) + data
+    def has_users(self, doc_id: str) -> bool:
+        return bool(self._presence.get(doc_id))
 
 
 protocol_handler = YjsProtocolHandler()

@@ -9,6 +9,21 @@ interface ApiResponse<T = unknown> {
   status: number
 }
 
+/** Pull a readable message out of DRF's error shapes. */
+function errorMessage(body: unknown, status: number): string {
+  if (body && typeof body === 'object') {
+    const b = body as Record<string, unknown>
+    if (typeof b.error === 'string') return b.error
+    if (typeof b.detail === 'string') return b.detail
+    for (const value of Object.values(b)) {
+      if (Array.isArray(value) && typeof value[0] === 'string') return value[0]
+      if (typeof value === 'string') return value
+    }
+  }
+  if (status >= 500) return 'The server had a problem. Please try again.'
+  return 'Request failed'
+}
+
 class ApiClient {
   private csrfToken: string | null = null
 
@@ -23,14 +38,13 @@ class ApiClient {
       credentials: 'include',
     })
     const data = await response.json()
-    this.csrfToken = data.csrfToken
-    return this.csrfToken
+    const token: string = data.csrfToken ?? ''
+    this.csrfToken = token
+    return token
   }
 
-  async request<T>(url: string, options: RequestOptions = {}): Promise<ApiResponse<T>> {
-    const csrfToken = await this.getCsrfToken()
-
-    const response = await fetch(url, {
+  private async send(url: string, options: RequestOptions, csrfToken: string): Promise<Response> {
+    return fetch(url, {
       method: options.method || 'GET',
       headers: {
         'Content-Type': 'application/json',
@@ -40,39 +54,24 @@ class ApiClient {
       body: options.body,
       credentials: 'include',
     })
+  }
 
-    if (!response.ok) {
-      // If we get a 403, it might be a stale CSRF token - clear it and retry once
-      if (response.status === 403 && this.csrfToken) {
-        this.csrfToken = null
-        const newCsrfToken = await this.getCsrfToken()
+  async request<T>(url: string, options: RequestOptions = {}): Promise<ApiResponse<T>> {
+    let response = await this.send(url, options, await this.getCsrfToken())
 
-        const retryResponse = await fetch(url, {
-          method: options.method || 'GET',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-CSRFToken': newCsrfToken,
-            ...options.headers,
-          },
-          body: options.body,
-          credentials: 'include',
-        })
-
-        if (retryResponse.ok) {
-          const data = await retryResponse.json()
-          return { data, status: retryResponse.status }
-        }
-
-        const error = await retryResponse.json().catch(() => ({ error: 'Request failed' }))
-        throw new Error(error.error || error.detail || 'Request failed')
-      }
-
-      const error = await response.json().catch(() => ({ error: 'Request failed' }))
-      throw new Error(error.error || error.detail || 'Request failed')
+    // A 403 may mean a stale CSRF token (e.g. after login): refresh once and retry.
+    if (response.status === 403 && this.csrfToken && options.method && options.method !== 'GET') {
+      this.csrfToken = null
+      response = await this.send(url, options, await this.getCsrfToken())
     }
 
-    const data = await response.json()
-    return { data, status: response.status }
+    if (!response.ok) {
+      const body = await response.json().catch(() => null)
+      throw new Error(errorMessage(body, response.status))
+    }
+
+    const text = await response.text()
+    return { data: (text ? JSON.parse(text) : null) as T, status: response.status }
   }
 
   async get<T>(url: string): Promise<ApiResponse<T>> {

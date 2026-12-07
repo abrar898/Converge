@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: converge
+    runtime: python
+    plan: free
+    buildCommand: ./build.sh
+    startCommand: ./start.sh
+    healthCheckPath: /api/auth/csrf/
+    envVars:
+      - key: DJANGO_SETTINGS_MODULE
+        value: config.settings.production
+      - key: SECRET_KEY
+        generateValue: true
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: NODE_VERSION
+        value: 20.18.0
+      # Optional: point at a Postgres database so edits survive redeploys.
+      # Without it the app uses SQLite, which resets to the demo seed on each deploy.
+      - key: DATABASE_URL
+        sync: false
+      # Optional: set to a Redis URL to run more than one instance.
+      - key: REDIS_URL
+        sync: false

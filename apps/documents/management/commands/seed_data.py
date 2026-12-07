@@ -5,6 +5,8 @@ from django.core.management.base import BaseCommand
 from django.contrib.auth.models import User
 from apps.documents.models import Document, DocumentAccess
 
+from .seed_content import content_for
+
 
 class Command(BaseCommand):
     help = 'Seeds the database with sample users and documents'
@@ -40,7 +42,7 @@ class Command(BaseCommand):
             {
                 'title': 'Project Roadmap 2024',
                 'owner': 'alice',
-                'share_with': [('bob', 'editor'), ('charlie', 'viewer')],
+                'share_with': [('bob', 'editor'), ('charlie', 'viewer'), ('demo', 'editor')],
             },
             {
                 'title': 'Meeting Notes - Q4 Planning',
@@ -50,7 +52,7 @@ class Command(BaseCommand):
             {
                 'title': 'API Documentation',
                 'owner': 'bob',
-                'share_with': [('alice', 'editor'), ('charlie', 'editor'), ('diana', 'viewer')],
+                'share_with': [('alice', 'editor'), ('charlie', 'editor'), ('diana', 'viewer'), ('demo', 'viewer')],
             },
             {
                 'title': 'Design System Guidelines',
@@ -99,6 +101,10 @@ class Command(BaseCommand):
                 self.stdout.write(f'  Created document: {doc.title}')
             else:
                 self.stdout.write(f'  Document exists: {doc.title}')
+
+            if not doc.current_snapshot:
+                doc.current_snapshot = content_for(doc.title)
+                doc.save(update_fields=['current_snapshot'])
 
             # Add sharing permissions
             for share_username, permission in doc_data['share_with']:

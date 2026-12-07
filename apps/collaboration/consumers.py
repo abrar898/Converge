@@ -8,10 +8,20 @@ from uuid import UUID
 from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.db import database_sync_to_async
 from django.contrib.auth.models import User
+from django.utils import timezone
 
 from apps.documents.models import Document, DocumentAccess, OperationLog
 from apps.documents.permissions import get_user_permission_level
-from .protocol import protocol_handler, presence_service, MessageType, SyncMessageType
+from .protocol import (
+    MessageType,
+    SyncMessageType,
+    decode_sync_payload,
+    presence_service,
+    protocol_handler,
+)
+
+# Persist the CRDT snapshot after this many edits (and on disconnect).
+SNAPSHOT_EVERY = 25
 
 logger = logging.getLogger(__name__)
 
@@ -88,10 +98,14 @@ class DocumentCollaborationConsumer(AsyncWebsocketConsumer):
                 self.channel_name
             )
 
-        if self.document_id:
+        if self.document_id and self.room_group_name:
             presence_service.remove_user(self.document_id, self.client_id)
             await self.save_snapshot()
-            await self.broadcast_presence()
+            if presence_service.has_users(self.document_id):
+                await self.broadcast_presence()
+            else:
+                # Last person left: the snapshot is saved, free the memory.
+                protocol_handler.remove_doc(self.document_id)
 
     async def receive(self, text_data=None, bytes_data=None):
         """Handle incoming WebSocket messages."""
@@ -108,26 +122,37 @@ class DocumentCollaborationConsumer(AsyncWebsocketConsumer):
         msg_type = data[0]
 
         if msg_type == MessageType.SYNC:
-            response = protocol_handler.process_message(self.document_id, data)
+            if len(data) < 2:
+                return
+            sync_type = data[1]
+            is_edit = sync_type in (SyncMessageType.SYNC_STEP_2, SyncMessageType.SYNC_UPDATE)
+            if is_edit and self.permission_level not in ('owner', 'editor'):
+                logger.warning("User %s tried to edit without permission", self.user.username)
+                return
+
+            try:
+                response = protocol_handler.process_message(self.document_id, data)
+            except Exception:
+                logger.exception("Bad sync message from %s", self.user.username)
+                return
 
             if response:
                 await self.send(bytes_data=response)
 
-            if len(data) > 1:
-                sync_type = data[1]
-                if sync_type == SyncMessageType.SYNC_UPDATE:
-                    if self.permission_level in ['owner', 'editor']:
-                        await self.channel_layer.group_send(
-                            self.room_group_name,
-                            {
-                                'type': 'sync_update',
-                                'data': list(data),
-                                'sender_channel_name': self.channel_name
-                            }
-                        )
-                        await self.save_operation(data[2:])
-                    else:
-                        logger.warning(f"User {self.user.username} tried to edit without permission")
+            if is_edit:
+                payload = decode_sync_payload(data)
+                if payload:
+                    await self.channel_layer.group_send(
+                        self.room_group_name,
+                        {
+                            'type': 'sync_update',
+                            'data': bytes(protocol_handler.encode_update(payload)).hex(),
+                            'sender_channel_name': self.channel_name
+                        }
+                    )
+                    seq = await self.save_operation(payload)
+                    if seq and seq % SNAPSHOT_EVERY == 0:
+                        await self.save_snapshot()
 
         elif msg_type == MessageType.AWARENESS:
             await self.handle_awareness_message(data)
@@ -176,7 +201,7 @@ class DocumentCollaborationConsumer(AsyncWebsocketConsumer):
             self.room_group_name,
             {
                 'type': 'awareness_update',
-                'data': list(data),
+                'data': bytes(data).hex(),
                 'sender_channel_name': self.channel_name
             }
         )
@@ -184,12 +209,12 @@ class DocumentCollaborationConsumer(AsyncWebsocketConsumer):
     async def sync_update(self, event):
         """Broadcast sync update to client."""
         if event['sender_channel_name'] != self.channel_name:
-            await self.send(bytes_data=bytes(event['data']))
+            await self.send(bytes_data=bytes.fromhex(event['data']))
 
     async def awareness_update(self, event):
         """Broadcast awareness update to client."""
         if event['sender_channel_name'] != self.channel_name:
-            await self.send(bytes_data=bytes(event['data']))
+            await self.send(bytes_data=bytes.fromhex(event['data']))
 
     async def cursor_update(self, event):
         """Broadcast cursor update to client."""
@@ -278,8 +303,11 @@ class DocumentCollaborationConsumer(AsyncWebsocketConsumer):
                 op_payload=payload,
                 created_by=self.user
             )
+            Document.objects.filter(id=self.document_id).update(updated_at=timezone.now())
+            return next_seq
         except Exception as e:
             logger.error(f"Error saving operation: {e}")
+            return None
 
     def _generate_user_color(self, user_id: int) -> str:
         """Generate a consistent color for a user."""
